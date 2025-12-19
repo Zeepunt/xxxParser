@@ -1,0 +1,2 @@
+bitstruct==8.21.0
+pycryptodome==3.23.0
