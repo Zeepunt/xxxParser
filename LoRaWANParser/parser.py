@@ -7,6 +7,7 @@ import base64
 import bitstruct
 import logging
 import json
+import math
 from enum import IntEnum
 from Crypto.Hash import CMAC
 from Crypto.Cipher import AES
@@ -347,8 +348,61 @@ def mac_command_parser(cmds: bytes, cmds_len: int, dir: int):
 
     return result
 
-def frm_payload_parser(payload: bytes):
-    result = {}
+def frm_payload_parser(payload: bytes, dev_addr: int, fport: int, fcnt: int, dir: int):
+    # FPort = 0: NwkSKey
+    # FPort = 1: AppSKey
+    if fport == 0:
+        key = g_nwk_skey
+    else:
+        key = g_app_skey
+
+    payload_len = len(payload)
+
+    # k = ceil(len(FRMPayload) / 16)
+    k = math.ceil(payload_len / 16)
+    logger.debug(f"Frame block number: {k}")
+
+    s = bytearray()
+
+    # A format
+    # Bytes   1        4        1       4               4            1     1
+    #      +------+----------+-----+---------+--------------------+------+---+
+    #      | 0x01 | 4 x 0x00 | Dir | DevAddr | FCntUp or FCntDown | 0x00 | i |
+    #      +------+----------+-----+---------+--------------------+------+---+
+    #
+    # i = 1 ... k
+    for i in range(1, k + 1):
+        a = bytearray(16)
+        a[0] = 0x01
+        a[5] = dir
+        a[6] = dev_addr & 0xFF
+        a[7] = (dev_addr >> 8) & 0xFF
+        a[8] = (dev_addr >> 16) & 0xFF
+        a[9] = (dev_addr >> 24) & 0xFF
+        a[10] = fcnt & 0xFF
+        a[11] = (fcnt >> 8) & 0xFF
+        a[12] = (fcnt >> 16) & 0xFF
+        a[13] = (fcnt >> 24) & 0xFF
+        a[15] = i
+
+        # S = aes128_encrypt(K, A)
+        cipher = AES.new(key, AES.MODE_ECB)
+        s_tmp = cipher.encrypt(bytes(a))
+        s.extend(s_tmp)
+
+    s = s[:payload_len]
+
+    # FRMPayloadPad = (FRMPayload | pad16) xor S
+    # data = FRMPayloadPad[0 ... len(FRMPayload) - 1] 
+    payload_xor = bytearray()
+    for i in range(payload_len):
+        payload_xor.append(payload[i] ^ s[i])
+    payload_xor = bytes(payload_xor)
+    logger.debug(f"Xor Payload: {payload_xor.hex()}")
+
+    result = {
+        'Data': f"{payload_xor.hex()}"
+    }
     return result
 def mac_payload_parser(packet: bytes, frame_type: LoRaWANFrameType):
     # MACPayload format
@@ -364,16 +418,16 @@ def mac_payload_parser(packet: bytes, frame_type: LoRaWANFrameType):
     dir = 0
     offset = 0
 
-    dev_addr, f_ctrl, f_cnt = bitstruct.unpack("u32u8u16", packet)
+    dev_addr, fctrl, fcnt = bitstruct.unpack("u32u8u16", packet)
     offset += 7
 
     dev_addr = int.from_bytes(dev_addr.to_bytes(4, 'big'), 'little')
-    f_cnt = int.from_bytes(f_cnt.to_bytes(2, 'big'), 'little')
-    logger.debug(f"DevAddr: 0x{dev_addr:08X}, FCtrl: 0x{f_ctrl:02X}, FCnt: 0x{f_cnt:04X}")
+    fcnt = int.from_bytes(fcnt.to_bytes(2, 'big'), 'little')
+    logger.debug(f"DevAddr: 0x{dev_addr:08X}, FCtrl: 0x{fctrl:02X}, FCnt: 0x{fcnt:04X}")
 
     result = {
         'DevAddr': f"0x{dev_addr:08X}",
-        'FCnt': f"{f_cnt}"
+        'FCnt': f"{fcnt}"
     }
 
     # DownLink FCtrl format
@@ -387,34 +441,34 @@ def mac_payload_parser(packet: bytes, frame_type: LoRaWANFrameType):
     #     +-----+-----------+-----+--------+----------+
     #     | ADR | ADRACKReq | ACK | ClassB | FOptsLen |
     #     +-----+-----------+-----+--------+----------+
-    f_opts_len = 0
+    fopts_len = 0
     if frame_type in (LoRaWANFrameType.FTYPE_UNCONFIRMED_DATA_UP, LoRaWANFrameType.FTYPE_CONFIRMED_DATA_UP):
-        adr, adk_ack_req, ack, class_b, f_opts_len = bitstruct.unpack("u1u1u1u1u4", f_ctrl.to_bytes(1, 'big'))
+        adr, adk_ack_req, ack, class_b, fopts_len = bitstruct.unpack("u1u1u1u1u4", fctrl.to_bytes(1, 'big'))
         result['FCtrl'] = {
             'ADR': f"{adr}",
             'ADRACKReq': f"{adk_ack_req}",
             'ACK': f"{ack}",
             'ClassB': f"{class_b}",
-            'FOptsLen': f"{f_opts_len}"
+            'FOptsLen': f"{fopts_len}"
         }
         dir = 0
     elif frame_type in (LoRaWANFrameType.FTYPE_UNCONFIRMED_DATA_DOWN, LoRaWANFrameType.FTYPE_CONFIRMED_DATA_DOWN):
-        adr, rfu, ack, f_pending, f_opts_len = bitstruct.unpack("u1u1u1u1u4", f_ctrl.to_bytes(1, 'big'))
-        logger.debug(f"FCtrl: ADR={adr}, RFU={rfu}, ACK={ack}, FPending={f_pending}, FOptsLen={f_opts_len}")
+        adr, rfu, ack, fpending, fopts_len = bitstruct.unpack("u1u1u1u1u4", fctrl.to_bytes(1, 'big'))
+        logger.debug(f"FCtrl: ADR={adr}, RFU={rfu}, ACK={ack}, FPending={fpending}, FOptsLen={fopts_len}")
         result['FCtrl'] = {
             'ADR': f"{adr}",
             'RFU': f"{rfu}",
             'ACK': f"{ack}",
-            'FPending': f"{f_pending}",
-            'FOptsLen': f"{f_opts_len}"
+            'FPending': f"{fpending}",
+            'FOptsLen': f"{fopts_len}"
         }
         dir = 1
     else:
         pass
 
-    if int(f_opts_len) > 0:
-        result['FOpts'] = mac_command_parser(packet[offset:], int(f_opts_len), dir)
-        offset += int(f_opts_len)
+    if int(fopts_len) > 0:
+        result['FOpts'] = mac_command_parser(packet[offset:], int(fopts_len), dir)
+        offset += int(fopts_len)
 
     # 如果只有 FHDR, len(packet) 大小为 7 (FOpts 不存在) 或 23 (FOpts 存在)
     # 如果存在数据, 同时会有 FPort 和 FRMPayload
@@ -429,10 +483,10 @@ def mac_payload_parser(packet: bytes, frame_type: LoRaWANFrameType):
 
         result['FRMPayload'] = {
             'EncryptedData': f"{frm_payload.hex()}",
-            'Payload': frm_payload_parser(frm_payload)
+            'Payload': frm_payload_parser(frm_payload, dev_addr, fport, fcnt, dir)
         }
 
-    return result, dev_addr, f_cnt, dir
+    return result, dev_addr, fcnt, dir
 
 def mic_calculator(packet: bytes, packet_len: int, key: bytes):
     """
@@ -507,7 +561,7 @@ def packet_parser(packet: bytes):
 
         mic = mic_calculator(new_packet, len(new_packet) - 4, g_app_key)
     else:
-        result['MACPayload'], dev_addr, f_cnt, dir = mac_payload_parser(packet[1:], LoRaWANFrameType.from_description(result['MHDR']['Ftype']))
+        result['MACPayload'], dev_addr, fcnt, dir = mac_payload_parser(packet[1:], LoRaWANFrameType.from_description(result['MHDR']['Ftype']))
 
         b0 = bytearray(16)
         b0[0] = 0x49
@@ -516,10 +570,10 @@ def packet_parser(packet: bytes):
         b0[7] = (dev_addr >> 8) & 0xFF
         b0[8] = (dev_addr >> 16) & 0xFF
         b0[9] = (dev_addr >> 24) & 0xFF
-        b0[10] = f_cnt & 0xFF
-        b0[11] = (f_cnt >> 8) & 0xFF
-        b0[12] = (f_cnt >> 16) & 0xFF
-        b0[13] = (f_cnt >> 24) & 0xFF
+        b0[10] = fcnt & 0xFF
+        b0[11] = (fcnt >> 8) & 0xFF
+        b0[12] = (fcnt >> 16) & 0xFF
+        b0[13] = (fcnt >> 24) & 0xFF
         b0[15] = len(packet) - 4
 
         new_packet = b0 + packet
